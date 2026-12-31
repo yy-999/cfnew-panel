@@ -14,7 +14,6 @@ concurrency:
   group: auto-sync-fork
   cancel-in-progress: false
 
-# 仓库读写权限 + Actions 运行记录管理权限
 permissions:
   contents: write
   actions: write
@@ -24,110 +23,93 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. 获取自己的 Fork 仓库
-      - name: Checkout Fork Repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          fetch-depth: 0
-          persist-credentials: true
-
-      # 2. 自动识别上游仓库
-      - name: Get Upstream Repository
-        id: upstream
+      # 1. 获取仓库信息
+      - name: Get Repository Information
+        id: repo
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
+          DEFAULT_BRANCH=$(gh api "repos/$REPO" --jq '.default_branch')
           UPSTREAM_URL=$(gh api "repos/$REPO" --jq '.parent.clone_url // empty')
 
           if [ -z "$UPSTREAM_URL" ]; then
-            echo "错误：无法获取原作者仓库，请检查当前仓库是否为 Fork。"
+            echo "错误：无法获取原作者仓库。"
             exit 1
           fi
 
+          echo "默认分支：$DEFAULT_BRANCH"
           echo "上游仓库：$UPSTREAM_URL"
-          echo "url=$UPSTREAM_URL" >> "$GITHUB_OUTPUT"
 
-      # 3. 获取上游所有分支
-      - name: Fetch Upstream Branches
+          echo "default_branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "upstream_url=$UPSTREAM_URL" >> "$GITHUB_OUTPUT"
+
+      # 2. Checkout 自己的 Fork 默认分支
+      - name: Checkout Fork Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.repo.outputs.default_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      # 3. 获取原作者默认分支
+      - name: Fetch Upstream Default Branch
         env:
-          UPSTREAM_URL: ${{ steps.upstream.outputs.url }}
+          UPSTREAM_URL: ${{ steps.repo.outputs.upstream_url }}
+          DEFAULT_BRANCH: ${{ steps.repo.outputs.default_branch }}
         run: |
           git remote add upstream "$UPSTREAM_URL"
 
           git fetch upstream \
-            '+refs/heads/*:refs/remotes/upstream/*' \
-            --prune
+            "refs/heads/$DEFAULT_BRANCH:refs/remotes/upstream/$DEFAULT_BRANCH"
 
-      # 4. 同步上游所有分支
-      - name: Sync All Branches
-        shell: bash
+      # 4. 同步默认分支
+      - name: Sync Default Branch
+        env:
+          DEFAULT_BRANCH: ${{ steps.repo.outputs.default_branch }}
         run: |
-          echo "开始同步上游所有分支..."
+          echo "开始同步默认分支：$DEFAULT_BRANCH"
 
-          UPDATED=0
-          SKIPPED=0
+          if git push origin \
+            "refs/remotes/upstream/$DEFAULT_BRANCH:refs/heads/$DEFAULT_BRANCH"; then
 
-          while IFS= read -r BRANCH; do
-            [ -z "$BRANCH" ] && continue
+            echo "默认分支同步完成！"
 
-            UPSTREAM_REF="refs/remotes/upstream/$BRANCH"
+          else
+            echo "同步失败或存在分支分歧，保留原有内容。"
+            echo "请检查分支保护规则或是否存在独立提交。"
+          fi
 
-            echo "--------------------------------"
-            echo "检查分支：$BRANCH"
-
-            if git push origin \
-              "$UPSTREAM_REF:refs/heads/$BRANCH"; then
-
-              echo "同步成功：$BRANCH"
-              UPDATED=$((UPDATED + 1))
-            else
-              echo "同步失败或存在分歧：$BRANCH"
-              SKIPPED=$((SKIPPED + 1))
-            fi
-
-          done < <(
-            git for-each-ref \
-              --format='%(refname:strip=3)' \
-              refs/remotes/upstream
-          )
-
-          echo "--------------------------------"
-          echo "同步完成"
-          echo "成功：$UPDATED"
-          echo "跳过或失败：$SKIPPED"
-
-      # 5. 更新运行时间（自动识别默认分支）
+      # 5. 更新运行时间（使用独立分支，避免影响同步）
       - name: 🕒 更新运行时间
         shell: bash
         env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DEFAULT_BRANCH: ${{ steps.repo.outputs.default_branch }}
         run: |
-          echo "当前默认分支：$DEFAULT_BRANCH"
-
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # 获取远端默认分支最新内容
-          git fetch origin "$DEFAULT_BRANCH"
+          # 获取独立的运行记录分支
+          if git ls-remote --exit-code --heads origin actions-heartbeat >/dev/null 2>&1; then
+            git fetch origin \
+              refs/heads/actions-heartbeat:refs/remotes/origin/actions-heartbeat
 
-          # 切换到远端最新默认分支
-          git checkout -B "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
+            git checkout -B actions-heartbeat origin/actions-heartbeat
+          else
+            git checkout -B actions-heartbeat "origin/$DEFAULT_BRANCH"
+          fi
 
-          # 更新时间（中国时区）
+          # 更新中国时区运行时间
           CURRENT_TIME=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')
-          echo "$CURRENT_TIME" > time.txt
 
+          echo "$CURRENT_TIME" > time.txt
           git add time.txt
 
           if git diff --cached --quiet; then
             echo "No need to commit"
           else
             git commit -m "⏱️ Auto Update by GitHub Actions $CURRENT_TIME"
-
-            git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
-
+            git push origin HEAD:refs/heads/actions-heartbeat
             echo "运行时间更新成功：$CURRENT_TIME"
           fi
 
@@ -140,7 +122,7 @@ jobs:
           CURRENT_RUN_ID: ${{ github.run_id }}
           WORKFLOW_NAME: ${{ github.workflow }}
         run: |
-          echo "开始清理旧的工作流运行记录..."
+          echo "开始清理旧的运行记录..."
 
           runs=$(gh run list \
             --repo "$REPO" \
@@ -150,8 +132,6 @@ jobs:
             --jq '.[].databaseId')
 
           for run_id in $runs; do
-
-            # 保留当前正在运行的记录
             if [ "$run_id" = "$CURRENT_RUN_ID" ]; then
               echo "保留当前运行记录：$run_id"
               continue
@@ -159,7 +139,6 @@ jobs:
 
             echo "删除旧运行记录：$run_id"
             gh run delete "$run_id" --repo "$REPO" || true
-
           done
 
-          echo "旧运行记录清理完成！"
+          echo "清理完成！"

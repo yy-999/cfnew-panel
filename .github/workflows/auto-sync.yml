@@ -80,37 +80,52 @@ jobs:
             echo "请检查分支保护规则或是否存在独立提交。"
           fi
 
-      # 5. 更新运行时间（使用独立分支，避免影响同步）
+      # 5. 更新运行时间（独立分支，不影响默认分支）
       - name: 🕒 更新运行时间
         shell: bash
-        env:
-          DEFAULT_BRANCH: ${{ steps.repo.outputs.default_branch }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # 获取独立的运行记录分支
-          if git ls-remote --exit-code --heads origin actions-heartbeat >/dev/null 2>&1; then
-            git fetch origin \
-              refs/heads/actions-heartbeat:refs/remotes/origin/actions-heartbeat
+          BRANCH="actions-heartbeat"
 
-            git checkout -B actions-heartbeat origin/actions-heartbeat
+          echo "检查维护分支：$BRANCH"
+
+          # 检查远程分支是否存在
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+
+            echo "维护分支已存在，拉取最新内容..."
+
+            git fetch origin "$BRANCH"
+
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+
           else
-            git checkout -B actions-heartbeat "origin/$DEFAULT_BRANCH"
+
+            echo "维护分支不存在，创建新分支..."
+
+            # 基于当前默认分支创建独立分支
+            git checkout -b "$BRANCH"
+
           fi
 
           # 更新中国时区运行时间
           CURRENT_TIME=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')
 
           echo "$CURRENT_TIME" > time.txt
+
           git add time.txt
 
           if git diff --cached --quiet; then
             echo "No need to commit"
           else
+
             git commit -m "⏱️ Auto Update by GitHub Actions $CURRENT_TIME"
-            git push origin HEAD:refs/heads/actions-heartbeat
+
+            git push -u origin "$BRANCH"
+
             echo "运行时间更新成功：$CURRENT_TIME"
+
           fi
 
       # 6. 清理旧的工作流运行记录

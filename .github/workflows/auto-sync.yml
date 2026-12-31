@@ -1,0 +1,165 @@
+
+name: Auto Sync Fork
+
+on:
+  # 每天运行一次（UTC 02:17）
+  schedule:
+    - cron: '17 2 * * *'
+
+  # 支持手动运行
+  workflow_dispatch:
+
+# 防止重复运行
+concurrency:
+  group: auto-sync-fork
+  cancel-in-progress: false
+
+# 仓库读写权限 + Actions 运行记录管理权限
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. 获取自己的 Fork 仓库
+      - name: Checkout Fork Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      # 2. 自动识别上游仓库
+      - name: Get Upstream Repository
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          UPSTREAM_URL=$(gh api "repos/$REPO" --jq '.parent.clone_url // empty')
+
+          if [ -z "$UPSTREAM_URL" ]; then
+            echo "错误：无法获取原作者仓库，请检查当前仓库是否为 Fork。"
+            exit 1
+          fi
+
+          echo "上游仓库：$UPSTREAM_URL"
+          echo "url=$UPSTREAM_URL" >> "$GITHUB_OUTPUT"
+
+      # 3. 获取上游所有分支
+      - name: Fetch Upstream Branches
+        env:
+          UPSTREAM_URL: ${{ steps.upstream.outputs.url }}
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+
+          git fetch upstream \
+            '+refs/heads/*:refs/remotes/upstream/*' \
+            --prune
+
+      # 4. 同步上游所有分支
+      - name: Sync All Branches
+        shell: bash
+        run: |
+          echo "开始同步上游所有分支..."
+
+          UPDATED=0
+          SKIPPED=0
+
+          while IFS= read -r BRANCH; do
+            [ -z "$BRANCH" ] && continue
+
+            UPSTREAM_REF="refs/remotes/upstream/$BRANCH"
+
+            echo "--------------------------------"
+            echo "检查分支：$BRANCH"
+
+            if git push origin \
+              "$UPSTREAM_REF:refs/heads/$BRANCH"; then
+
+              echo "同步成功：$BRANCH"
+              UPDATED=$((UPDATED + 1))
+            else
+              echo "同步失败或存在分歧：$BRANCH"
+              SKIPPED=$((SKIPPED + 1))
+            fi
+
+          done < <(
+            git for-each-ref \
+              --format='%(refname:strip=3)' \
+              refs/remotes/upstream
+          )
+
+          echo "--------------------------------"
+          echo "同步完成"
+          echo "成功：$UPDATED"
+          echo "跳过或失败：$SKIPPED"
+
+      # 5. 更新运行时间（自动识别默认分支）
+      - name: 🕒 更新运行时间
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          echo "当前默认分支：$DEFAULT_BRANCH"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # 获取远端默认分支最新内容
+          git fetch origin "$DEFAULT_BRANCH"
+
+          # 切换到远端最新默认分支
+          git checkout -B "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
+
+          # 更新时间（中国时区）
+          CURRENT_TIME=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')
+          echo "$CURRENT_TIME" > time.txt
+
+          git add time.txt
+
+          if git diff --cached --quiet; then
+            echo "No need to commit"
+          else
+            git commit -m "⏱️ Auto Update by GitHub Actions $CURRENT_TIME"
+
+            git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
+
+            echo "运行时间更新成功：$CURRENT_TIME"
+          fi
+
+      # 6. 清理旧的工作流运行记录
+      - name: 🧹 清理旧的工作流运行记录
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+        run: |
+          echo "开始清理旧的工作流运行记录..."
+
+          runs=$(gh run list \
+            --repo "$REPO" \
+            --workflow="$WORKFLOW_NAME" \
+            --limit=100 \
+            --json databaseId \
+            --jq '.[].databaseId')
+
+          for run_id in $runs; do
+
+            # 保留当前正在运行的记录
+            if [ "$run_id" = "$CURRENT_RUN_ID" ]; then
+              echo "保留当前运行记录：$run_id"
+              continue
+            fi
+
+            echo "删除旧运行记录：$run_id"
+            gh run delete "$run_id" --repo "$REPO" || true
+
+          done
+
+          echo "旧运行记录清理完成！"
